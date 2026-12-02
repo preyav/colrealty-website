@@ -14,12 +14,20 @@ class MLSClientError(Exception):
 
 class MLSRateLimitError(MLSClientError):
     """MLS Grid rejected a request because of rate limiting."""
-    pass
+
+    def __init__(self, *args, status_code=None, retry_after=None):
+        super().__init__(*args)
+        self.status_code = status_code
+        self.retry_after = retry_after
 
 
 class MLSBatchStopError(MLSClientError):
     """Stop batch recovery when MLS Grid denies access or is unavailable."""
-    pass
+
+    def __init__(self, *args, status_code=None, retry_after=None):
+        super().__init__(*args)
+        self.status_code = status_code
+        self.retry_after = retry_after
 
 
 class MLSClient:
@@ -71,11 +79,15 @@ class MLSClient:
             )
             if response.status_code == 429:
                 raise MLSRateLimitError(
-                    "MLS Grid rate limit reached (HTTP 429)"
+                    "MLS Grid rate limit reached (HTTP 429)",
+                    status_code=response.status_code,
+                    retry_after=response.headers.get("Retry-After"),
                 )
             if response.status_code in (403, 503):
                 raise MLSBatchStopError(
-                    f"MLS Grid media lookup stopped (HTTP {response.status_code})"
+                    f"MLS Grid media lookup stopped (HTTP {response.status_code})",
+                    status_code=response.status_code,
+                    retry_after=response.headers.get("Retry-After"),
                 )
             if response.status_code == 400:
                 try:

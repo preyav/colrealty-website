@@ -18,8 +18,13 @@ Run manually:
 
 import json
 import logging
+import os
+import tempfile
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
+from urllib.parse import urlsplit
+import re
 
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
@@ -28,7 +33,7 @@ from django.db.models import Q
 from common.media_storage import media_storage_key
 from listings.models import Listing
 from rentals.models import Rental
-from mls_sync.image_cache import cache_primary_photo, PrimaryImageRateLimitError, PrimaryImageBatchStopError
+from mls_sync.image_cache import cache_primary_photo, cache_listing_photos, _get_gallery_cache_path, PrimaryImageRateLimitError, PrimaryImageBatchStopError
 from mls_sync.client import MLSClient, MLSClientError, MLSRateLimitError, MLSBatchStopError
 from django.core.files.storage import default_storage
 from mls_sync.image_cache import _get_cache_path
@@ -42,7 +47,67 @@ NOT_FOUND_COOLDOWN_DAYS = 7
 MAIN_IMAGE_COOLDOWN_FILE = Path("logs/cache_images_main_cooldown.json")
 MAIN_IMAGE_COOLDOWN_HOURS = 12
 
+RECOVERY_PAUSE_KEY = "__refresh_batch_pause_v1__"
+RECOVERY_PAUSE_MINIMUMS = {
+    403: timedelta(minutes=60),
+    429: timedelta(minutes=30),
+    503: timedelta(minutes=15),
+}
+RECOVERY_PAUSE_UNKNOWN_STATUS = timedelta(minutes=60)
+
 DEFAULT_LIMIT = 10
+MAX_GALLERY_IMAGES = 40
+
+
+def _load_json_dict(path):
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except json.JSONDecodeError as exc:
+        raise CommandError(f"Invalid JSON in cache file {path}.") from exc
+    except UnicodeError as exc:
+        raise CommandError(f"Cache file {path} is not valid UTF-8.") from exc
+    except OSError as exc:
+        raise CommandError(f"Unable to read cache file {path}: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise CommandError(f"Cache file {path} must contain a JSON object.")
+    return data
+
+
+def _save_json_dict(path, data):
+    if not isinstance(data, dict):
+        raise CommandError(f"Cache data for {path} must be a dictionary.")
+
+    # Do not replace cooldown state that cannot be read and validated.
+    _load_json_dict(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            temporary_path = Path(f.name)
+            json.dump(data, f, indent=2, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+
+        os.replace(temporary_path, path)
+        temporary_path = None
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink()
+            except FileNotFoundError:
+                pass
 
 
 def is_permanent_media_url(url):
@@ -51,39 +116,114 @@ def is_permanent_media_url(url):
 
 
 def load_not_found_cache():
-    if not NOT_FOUND_FILE.exists():
-        return {}
-
-    try:
-        with NOT_FOUND_FILE.open("r", encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return {}
+    return _load_json_dict(NOT_FOUND_FILE)
 
 
 def save_not_found_cache(data):
-    NOT_FOUND_FILE.parent.mkdir(parents=True, exist_ok=True)
-
-    with NOT_FOUND_FILE.open("w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, sort_keys=True)
+    _save_json_dict(NOT_FOUND_FILE, data)
 
 
 def load_main_image_cooldown():
-    if not MAIN_IMAGE_COOLDOWN_FILE.exists():
-        return {}
-
-    try:
-        with MAIN_IMAGE_COOLDOWN_FILE.open("r", encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return {}
+    return _load_json_dict(MAIN_IMAGE_COOLDOWN_FILE)
 
 
 def save_main_image_cooldown(data):
-    MAIN_IMAGE_COOLDOWN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _save_json_dict(MAIN_IMAGE_COOLDOWN_FILE, data)
 
-    with MAIN_IMAGE_COOLDOWN_FILE.open("w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, sort_keys=True)
+
+def _parse_recovery_pause(pause):
+    if not isinstance(pause, dict):
+        raise CommandError("Shared recovery pause metadata is invalid.")
+
+    expires_at = pause.get("expires_at")
+    if not isinstance(expires_at, str):
+        raise CommandError("Shared recovery pause expiration is invalid.")
+    try:
+        expiration = datetime.fromisoformat(expires_at)
+        if expiration.tzinfo is None or expiration.utcoffset() is None:
+            raise ValueError("timezone information is required")
+        expiration = expiration.astimezone(timezone.utc)
+    except (OverflowError, ValueError) as exc:
+        raise CommandError(
+            "Shared recovery pause expiration is invalid."
+        ) from exc
+
+    status_code = pause.get("status_code")
+    if status_code is not None and (
+        isinstance(status_code, bool) or not isinstance(status_code, int)
+    ):
+        raise CommandError("Shared recovery pause status is invalid.")
+    source = pause.get("source")
+    if not isinstance(source, str) or source not in ("mls", "primary_image"):
+        raise CommandError("Shared recovery pause source is invalid.")
+    return expiration
+
+
+def _retry_after_expiration(retry_after, now):
+    if not isinstance(retry_after, str):
+        return None
+
+    value = retry_after.strip()
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        try:
+            expiration = parsedate_to_datetime(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        try:
+            if expiration.tzinfo is None:
+                expiration = expiration.replace(tzinfo=timezone.utc)
+            else:
+                expiration = expiration.astimezone(timezone.utc)
+        except (OverflowError, ValueError):
+            return None
+    else:
+        if seconds < 0:
+            return None
+        try:
+            expiration = now + timedelta(seconds=seconds)
+        except OverflowError:
+            return None
+
+    return expiration if expiration > now else None
+
+
+def _set_recovery_pause(main_cooldown, exc, now):
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, bool) or not isinstance(status_code, int):
+        status_code = None
+
+    minimum_duration = RECOVERY_PAUSE_MINIMUMS.get(
+        status_code, RECOVERY_PAUSE_UNKNOWN_STATUS
+    )
+    minimum_expiration = now + minimum_duration
+    server_expiration = _retry_after_expiration(
+        getattr(exc, "retry_after", None), now
+    )
+    expiration = max(
+        minimum_expiration,
+        server_expiration or minimum_expiration,
+    )
+
+    if RECOVERY_PAUSE_KEY in main_cooldown:
+        existing_pause = main_cooldown[RECOVERY_PAUSE_KEY]
+        existing_expiration = _parse_recovery_pause(existing_pause)
+        if existing_expiration > now:
+            if existing_expiration >= expiration:
+                return
+            expiration = max(expiration, existing_expiration)
+
+    source = (
+        "mls"
+        if isinstance(exc, (MLSRateLimitError, MLSBatchStopError))
+        else "primary_image"
+    )
+    main_cooldown[RECOVERY_PAUSE_KEY] = {
+        "expires_at": expiration.isoformat(),
+        "status_code": status_code,
+        "source": source,
+    }
 
 
 class Command(BaseCommand):
@@ -97,6 +237,11 @@ class Command(BaseCommand):
             "--refresh-media",
             action="store_true",
             help="Fetch fresh primary Media for exactly one --mls-id (no bulk scan)",
+        )
+        parser.add_argument(
+            "--refresh-gallery",
+            action="store_true",
+            help="Cache one record's stored gallery URLs; no MLS lookup or feed scan",
         )
         parser.add_argument(
             "--refresh-batch",
@@ -133,6 +278,63 @@ class Command(BaseCommand):
             action="store_true",
             help="Process Rental model instead of Listing model",
         )
+
+    def _refresh_gallery(self, mls_id, use_rentals):
+        """Cache one stored gallery, committing DB URLs only after full success."""
+        Model = Rental if use_rentals else Listing
+        record = Model.objects.filter(mls_id=mls_id).first()
+        if record is None:
+            raise CommandError(f"No {'Rental' if use_rentals else 'Listing'} record for {mls_id}")
+
+        urls = record.image_urls or []
+        if not isinstance(urls, list) or not urls or len(urls) > MAX_GALLERY_IMAGES:
+            raise CommandError(f"Gallery must contain 1–{MAX_GALLERY_IMAGES} images")
+        if any(not isinstance(u, str) or not u.strip() for u in urls):
+            raise CommandError("Gallery contains an empty or invalid image URL")
+        urls = [u.strip() for u in urls]
+
+        # Validate every identity and signed-URL expiry before any downloads.
+        # MLS Grid embeds expires= in the URL path rather than its query string.
+        paths = []
+        now = datetime.now(timezone.utc).timestamp()
+        for url in urls:
+            try:
+                paths.append(_get_gallery_cache_path(mls_id, url))
+            except ValueError as exc:
+                raise CommandError(f"Unsafe gallery source: {exc}") from exc
+            parsed = urlsplit(url)
+            if parsed.hostname and parsed.hostname.lower() == "media.mlsgrid.com":
+                match = re.search(r"(?:^|[&/?])expires=(\d+)(?:[&/]|$)", parsed.path)
+                if not match:
+                    raise CommandError("MLS Grid gallery URL has no verifiable expiration")
+                if int(match.group(1)) <= now + 60:
+                    raise CommandError(
+                        "Stored MLS Grid gallery URL is expired or expiring; "
+                        "obtain fresh media URLs before recovery"
+                    )
+        if len(paths) != len(set(paths)):
+            raise CommandError("Gallery has duplicate photo identities")
+
+        try:
+            main, gallery = cache_listing_photos(mls_id, urls)
+        except (PrimaryImageRateLimitError, PrimaryImageBatchStopError) as exc:
+            raise CommandError(f"Gallery stopped by image server: {exc}") from exc
+        except Exception as exc:
+            raise CommandError(f"Gallery caching failed; database unchanged: {exc}") from exc
+
+        if (len(gallery) != len(urls) or not main or main != gallery[0]
+                or any(not is_permanent_media_url(u) for u in gallery)):
+            raise CommandError("Incomplete gallery; database unchanged")
+
+        # The download step can populate storage, but never partially updates DB.
+        Model.objects.filter(pk=record.pk).update(
+            main_image_url=main,
+            image_urls=gallery,
+        )
+        self.stdout.write(self.style.SUCCESS(
+            f"{mls_id}: cached all {len(gallery)} gallery images; "
+            "status and other record fields unchanged"
+        ))
 
     def _refresh_one(self, mls_id, use_rentals):
         """Opt-in single-ID recovery; no feed traversal or gallery mutation."""
@@ -248,10 +450,38 @@ class Command(BaseCommand):
 
         Model = Rental if use_rentals else Listing
         model_name = "Rental" if use_rentals else "Listing"
+        limit = max(0, min(limit, 10))
+        recent_scan_limit = 30
+        backlog_scan_limit = 110
+        integrity_scan_limit = 20
+        storage_check_limits = {
+            "recovery_path_recent": 40,
+            "recovery_path_backlog": 24,
+            "integrity_url_recent": 10,
+            "integrity_url_backlog": 10,
+            "integrity_path_recent": 4,
+            "integrity_path_backlog": 4,
+        }
+        scan_state_key = "__refresh_batch_scan_v1__"
 
         now = datetime.now(timezone.utc)
         main_cooldown = load_main_image_cooldown()
+        if RECOVERY_PAUSE_KEY in main_cooldown:
+            pause = main_cooldown[RECOVERY_PAUSE_KEY]
+            pause_expiration = _parse_recovery_pause(pause)
+            if pause_expiration > now:
+                logger.warning(
+                    "Primary image batch paused until %s",
+                    pause_expiration.isoformat(),
+                )
+                return
+            main_cooldown.pop(RECOVERY_PAUSE_KEY)
+            save_main_image_cooldown(main_cooldown)
+
         not_found = load_not_found_cache()
+        scan_state = main_cooldown.get(scan_state_key, {})
+        if not isinstance(scan_state, dict):
+            scan_state = {}
 
         def cooling_down(cache, mls_id, duration):
             timestamp = cache.get(mls_id)
@@ -278,10 +508,7 @@ class Command(BaseCommand):
             .exclude(mls_id__isnull=True)
             .exclude(mls_id="")
         )
-        scan_limit = min(100, max(20, limit * 10))
         recent_cutoff = now - timedelta(hours=24)
-        recent_scan_slots = scan_limit // 2
-        backlog_scan_slots = scan_limit - recent_scan_slots
 
         recent_qs = qs.filter(
             mls_modification_timestamp__gte=recent_cutoff
@@ -291,72 +518,364 @@ class Command(BaseCommand):
             | Q(mls_modification_timestamp__isnull=True)
         ).order_by("created_at", "pk")
 
-        recent_candidates = list(recent_qs[:recent_scan_slots])
-        backlog_candidates = list(backlog_qs[:backlog_scan_slots])
+        def scan_window(queryset, cursor_name, timestamp_field, ordering,
+                        window_size, descending=False):
+            cursor = scan_state.get(cursor_name)
+            cursor_timestamp = None
+            cursor_pk = None
+            if isinstance(cursor, dict):
+                try:
+                    cursor_timestamp = datetime.fromisoformat(
+                        cursor["timestamp"]
+                    )
+                    if cursor_timestamp.tzinfo is None:
+                        cursor_timestamp = cursor_timestamp.replace(
+                            tzinfo=timezone.utc
+                        )
+                    cursor_pk = Model._meta.pk.to_python(cursor["pk"])
+                except (KeyError, TypeError, ValueError):
+                    cursor_timestamp = None
+                    cursor_pk = None
 
-        # Fill unused scan capacity from the other group, still respecting
-        # the fixed overall database scan bound.
-        if len(recent_candidates) < recent_scan_slots:
-            backlog_candidates = list(
-                backlog_qs[:scan_limit - len(recent_candidates)]
-            )
-        elif len(backlog_candidates) < backlog_scan_slots:
-            recent_candidates = list(
-                recent_qs[:scan_limit - len(backlog_candidates)]
-            )
+            ordered = queryset.order_by(*ordering)
+            if cursor_timestamp is None or cursor_pk is None:
+                return list(ordered[:window_size])
 
-        # Reserve approximately one third of recovery capacity for backlog
-        # when both groups contain eligible records. For limit=1, prefer
-        # recent inventory; older records are considered when none qualify.
-        backlog_slots = max(1, (limit + 2) // 3) if limit > 1 else 0
-        recent_slots = limit - backlog_slots
-        candidates = (
-            recent_candidates[:recent_slots]
-            + backlog_candidates[:backlog_slots]
-            + recent_candidates[recent_slots:]
-            + backlog_candidates[backlog_slots:]
+            if descending:
+                after_cursor = (
+                    Q(**{f"{timestamp_field}__lt": cursor_timestamp})
+                    | Q(**{
+                        timestamp_field: cursor_timestamp,
+                        "pk__gt": cursor_pk,
+                    })
+                )
+                before_cursor = (
+                    Q(**{f"{timestamp_field}__gt": cursor_timestamp})
+                    | Q(**{
+                        timestamp_field: cursor_timestamp,
+                        "pk__lte": cursor_pk,
+                    })
+                )
+            else:
+                after_cursor = (
+                    Q(**{f"{timestamp_field}__gt": cursor_timestamp})
+                    | Q(**{
+                        timestamp_field: cursor_timestamp,
+                        "pk__gt": cursor_pk,
+                    })
+                )
+                before_cursor = (
+                    Q(**{f"{timestamp_field}__lt": cursor_timestamp})
+                    | Q(**{
+                        timestamp_field: cursor_timestamp,
+                        "pk__lte": cursor_pk,
+                    })
+                )
+
+            rows = list(ordered.filter(after_cursor)[:window_size])
+            if len(rows) < window_size:
+                rows.extend(
+                    ordered.filter(before_cursor)[:window_size - len(rows)]
+                )
+            return rows
+
+        recent_cursor = f"{model_name.lower()}_recent"
+        backlog_cursor = f"{model_name.lower()}_backlog"
+        recent_integrity_cursor = (
+            f"{model_name.lower()}_integrity_recent"
         )
+        backlog_integrity_cursor = (
+            f"{model_name.lower()}_integrity_backlog"
+        )
+        streams = {
+            recent_cursor: {
+                "rows": scan_window(
+                    recent_qs,
+                    recent_cursor,
+                    "mls_modification_timestamp",
+                    ("-mls_modification_timestamp", "pk"),
+                    recent_scan_limit,
+                    descending=True,
+                ),
+                "timestamp_field": "mls_modification_timestamp",
+                "group": "recent",
+                "examined": 0,
+                "next_index": 0,
+            },
+            backlog_cursor: {
+                "rows": scan_window(
+                    backlog_qs,
+                    backlog_cursor,
+                    "created_at",
+                    ("created_at", "pk"),
+                    backlog_scan_limit,
+                ),
+                "timestamp_field": "created_at",
+                "group": "backlog",
+                "examined": 0,
+                "next_index": 0,
+            },
+            recent_integrity_cursor: {
+                "rows": scan_window(
+                    recent_qs,
+                    recent_integrity_cursor,
+                    "mls_modification_timestamp",
+                    ("-mls_modification_timestamp", "pk"),
+                    integrity_scan_limit,
+                    descending=True,
+                ),
+                "timestamp_field": "mls_modification_timestamp",
+                "group": "recent",
+                "examined": 0,
+                "next_index": 0,
+            },
+            backlog_integrity_cursor: {
+                "rows": scan_window(
+                    backlog_qs,
+                    backlog_integrity_cursor,
+                    "created_at",
+                    ("created_at", "pk"),
+                    integrity_scan_limit,
+                ),
+                "timestamp_field": "created_at",
+                "group": "backlog",
+                "examined": 0,
+                "next_index": 0,
+            },
+        }
 
-        selected = []
+        storage_results = {}
+        storage_check_count = {
+            name: 0 for name in storage_check_limits
+        }
+        recovery_budget_names = (
+            "recovery_path_recent",
+            "recovery_path_backlog",
+        )
+        recovery_check_limit = sum(
+            storage_check_limits[name] for name in recovery_budget_names
+        )
+        recovery_budget_redistribution = False
 
-        for record in candidates:
-            mls_id = record.mls_id
-            current_url = record.main_image_url or ""
+        def storage_exists(key, budget_name):
+            if key not in storage_results:
+                budget_limit = storage_check_limits[budget_name]
+                if budget_name in recovery_budget_names:
+                    if recovery_budget_redistribution:
+                        other_budget = next(
+                            name
+                            for name in recovery_budget_names
+                            if name != budget_name
+                        )
+                        budget_limit = (
+                            recovery_check_limit
+                            - storage_check_count[other_budget]
+                        )
+                    recovery_checks = sum(
+                        storage_check_count[name]
+                        for name in recovery_budget_names
+                    )
+                    if recovery_checks >= recovery_check_limit:
+                        return None
+                if (
+                    storage_check_count[budget_name] >= budget_limit
+                ):
+                    return None
+                storage_check_count[budget_name] += 1
+                storage_results[key] = default_storage.exists(key)
+            return storage_results[key]
 
-            # Skip records with an existing permanent primary image.
-            storage_key = media_storage_key(current_url)
-            if storage_key and default_storage.exists(storage_key):
-                continue
-
-            # Reuse cached S3 images even during cooldown.
-            # This requires no MLS Grid API request.
-            existing_path = None
+        def find_cached_path(record, group, source):
+            budget_name = f"{source}_path_{group}"
             for ext in (".jpg", ".jpeg", ".png", ".webp"):
-                path = f"listings/{mls_id}/photo_000{ext}"
-                if default_storage.exists(path):
-                    existing_path = path
+                path = f"listings/{record.mls_id}/photo_000{ext}"
+                exists = storage_exists(path, budget_name)
+                if exists is None:
+                    return None, False
+                if exists:
+                    return path, True
+            return None, True
+
+        eligible = {
+            "recent": {"recovery": [], "integrity": []},
+            "backlog": {"recovery": [], "integrity": []},
+        }
+        candidate_keys = set()
+
+        def consider_candidate(
+            record, cursor_name, index, existing_path, source
+        ):
+            group = streams[cursor_name]["group"]
+            if not existing_path and (
+                cooling_down(
+                    main_cooldown,
+                    record.mls_id,
+                    timedelta(hours=MAIN_IMAGE_COOLDOWN_HOURS),
+                )
+                or cooling_down(
+                    not_found,
+                    record.mls_id,
+                    timedelta(days=NOT_FOUND_COOLDOWN_DAYS),
+                )
+            ):
+                return
+
+            key = (group, record.pk)
+            if key in candidate_keys:
+                return
+
+            candidate_keys.add(key)
+            eligible[group][source].append({
+                "record": record,
+                "existing_path": existing_path,
+                "cursor_name": cursor_name,
+                "index": index,
+            })
+
+        def scan_recovery_candidates(cursor_name, target_count):
+            stream = streams[cursor_name]
+            group = stream["group"]
+
+            while (
+                stream["next_index"] < len(stream["rows"])
+                and len(eligible[group]["recovery"]) < target_count
+            ):
+                index = stream["next_index"]
+                record = stream["rows"][index]
+
+                # Permanent URLs are handled by the independent integrity
+                # audit; nonpermanent URLs are the recovery-first candidates.
+                if media_storage_key(record.main_image_url or "") is not None:
+                    stream["examined"] = index + 1
+                    stream["next_index"] = index + 1
+                    continue
+
+                existing_path, complete = find_cached_path(
+                    record, group, "recovery"
+                )
+                if not complete:
                     break
 
-            # Apply cooldown only when an MLS request may be needed.
-            if not existing_path:
-                if cooling_down(
-                    main_cooldown,
-                    mls_id,
-                    timedelta(hours=MAIN_IMAGE_COOLDOWN_HOURS),
-                ):
+                consider_candidate(
+                    record, cursor_name, index, existing_path, "recovery"
+                )
+                stream["examined"] = index + 1
+                stream["next_index"] = index + 1
+
+        def scan_integrity_candidates(cursor_name):
+            stream = streams[cursor_name]
+            group = stream["group"]
+            audit_budget = f"integrity_url_{group}"
+            audited_urls = 0
+
+            while (
+                stream["next_index"] < len(stream["rows"])
+                and not eligible[group]["integrity"]
+            ):
+                index = stream["next_index"]
+                record = stream["rows"][index]
+                storage_key = media_storage_key(
+                    record.main_image_url or ""
+                )
+                if storage_key is None:
+                    stream["examined"] = index + 1
+                    stream["next_index"] = index + 1
+                    continue
+                if audited_urls >= storage_check_limits[audit_budget]:
+                    break
+
+                exists = storage_exists(storage_key, audit_budget)
+                if exists is None:
+                    break
+                audited_urls += 1
+                if exists:
+                    stream["examined"] = index + 1
+                    stream["next_index"] = index + 1
                     continue
 
-                if cooling_down(
-                    not_found,
-                    mls_id,
-                    timedelta(days=NOT_FOUND_COOLDOWN_DAYS),
-                ):
-                    continue
+                existing_path, complete = find_cached_path(
+                    record, group, "integrity"
+                )
+                if not complete:
+                    break
 
-            selected.append(record)
+                previous_count = len(eligible[group]["integrity"])
+                consider_candidate(
+                    record, cursor_name, index, existing_path, "integrity"
+                )
+                stream["examined"] = index + 1
+                stream["next_index"] = index + 1
+                if len(eligible[group]["integrity"]) > previous_count:
+                    break
 
-            if len(selected) >= limit:
-                break
+        if limit:
+            backlog_slots = max(1, (limit + 2) // 3) if limit > 1 else 0
+            recent_slots = limit - backlog_slots
+            quotas = {"recent": recent_slots, "backlog": backlog_slots}
+
+            for group, cursor_name in (
+                ("recent", recent_cursor),
+                ("backlog", backlog_cursor),
+            ):
+                quota = quotas[group]
+                recovery_target = max(0, quota - 1) if quota else 0
+                scan_recovery_candidates(cursor_name, recovery_target)
+
+            for group, cursor_name in (
+                ("recent", recent_integrity_cursor),
+                ("backlog", backlog_integrity_cursor),
+            ):
+                if quotas[group]:
+                    scan_integrity_candidates(cursor_name)
+
+            for group, cursor_name in (
+                ("recent", recent_cursor),
+                ("backlog", backlog_cursor),
+            ):
+                recovery_target = max(
+                    0,
+                    quotas[group] - len(eligible[group]["integrity"]),
+                )
+                scan_recovery_candidates(cursor_name, recovery_target)
+
+            selected = []
+            for group in ("recent", "backlog"):
+                selected.extend(eligible[group]["integrity"])
+                selected.extend(eligible[group]["recovery"])
+
+            remaining_slots = limit - len(selected)
+            recovery_budget_redistribution = True
+            for group, integrity_cursor, recovery_cursor in (
+                ("recent", recent_integrity_cursor, recent_cursor),
+                ("backlog", backlog_integrity_cursor, backlog_cursor),
+            ):
+                if not remaining_slots:
+                    break
+                if not eligible[group]["integrity"]:
+                    previous_count = len(eligible[group]["integrity"])
+                    scan_integrity_candidates(integrity_cursor)
+                    new_integrity = eligible[group]["integrity"][
+                        previous_count:
+                    ]
+                    if new_integrity:
+                        selected.extend(new_integrity)
+                        remaining_slots -= len(new_integrity)
+                if remaining_slots:
+                    current_recovery = eligible[group]["recovery"]
+                    previous_count = len(current_recovery)
+                    recovery_target = min(
+                        limit - len(eligible[group]["integrity"]),
+                        previous_count + remaining_slots,
+                    )
+                    scan_recovery_candidates(
+                        recovery_cursor, recovery_target
+                    )
+                    additions = current_recovery[previous_count:]
+                    selected.extend(additions)
+                    remaining_slots -= len(additions)
+        else:
+            selected = []
+
         self.stdout.write(
             f"Selected {len(selected)} records; maximum allowed: {limit}"
         )
@@ -366,18 +885,17 @@ class Command(BaseCommand):
         failed = 0
         api_requests = 0
         client = None
+        processed_candidates = set()
 
-        for record in selected:
+        for candidate in selected:
+            record = candidate["record"]
+            existing_path = candidate["existing_path"]
+            processed_candidates.add(
+                (candidate["cursor_name"], candidate["index"])
+            )
             mls_id = record.mls_id
 
             # Reuse existing permanent storage before requesting MLS data.
-            existing_path = None
-            for ext in (".jpg", ".jpeg", ".png", ".webp"):
-                path = f"listings/{mls_id}/photo_000{ext}"
-                if default_storage.exists(path):
-                    existing_path = path
-                    break
-
             if existing_path:
                 permanent_url = default_storage.url(existing_path)
                 Model.objects.filter(pk=record.pk).update(
@@ -404,11 +922,14 @@ class Command(BaseCommand):
             ):
                 continue
 
+            targeted_lookup = False
+            batch_stopped = False
             try:
                 if client is None:
                     client = MLSClient()
 
                 # Exactly one property-specific media lookup per record.
+                targeted_lookup = True
                 api_requests += 1
                 media = client.get_property_media(mls_id)
 
@@ -445,13 +966,21 @@ class Command(BaseCommand):
                     failed += 1
                     main_cooldown[mls_id] = now.isoformat()
 
-            except (MLSRateLimitError, MLSBatchStopError, PrimaryImageRateLimitError, PrimaryImageBatchStopError):
+            except (
+                MLSRateLimitError,
+                MLSBatchStopError,
+                PrimaryImageRateLimitError,
+                PrimaryImageBatchStopError,
+            ) as exc:
                 self.stderr.write(
                     self.style.ERROR(
                         f"MLS access/rate-limit error: stopping batch immediately at {mls_id}"
                     )
                 )
-                main_cooldown[mls_id] = now.isoformat()
+                batch_stopped = True
+                error_time = datetime.now(timezone.utc)
+                main_cooldown[mls_id] = error_time.isoformat()
+                _set_recovery_pause(main_cooldown, exc, error_time)
                 break
 
             except MLSClientError as exc:
@@ -471,16 +1000,51 @@ class Command(BaseCommand):
             finally:
                 save_main_image_cooldown(main_cooldown)
                 save_not_found_cache(not_found)
+                if targeted_lookup and not batch_stopped:
+                    time.sleep(2)
 
-            # Conservative spacing between property-specific requests.
-            time.sleep(2)
+        all_eligible = [
+            candidate
+            for group_candidates in eligible.values()
+            for source_candidates in group_candidates.values()
+            for candidate in source_candidates
+        ]
+        for cursor_name, stream in streams.items():
+            safe_index = stream["examined"] - 1
+            for candidate in all_eligible:
+                if (
+                    candidate["cursor_name"] == cursor_name
+                    and (
+                        candidate["cursor_name"],
+                        candidate["index"],
+                    ) not in processed_candidates
+                ):
+                    safe_index = min(safe_index, candidate["index"] - 1)
 
+            if safe_index >= 0:
+                record = stream["rows"][safe_index]
+                scan_state[cursor_name] = {
+                    "timestamp": getattr(
+                        record, stream["timestamp_field"]
+                    ).isoformat(),
+                    "pk": record.pk,
+                }
+
+        main_cooldown[scan_state_key] = scan_state
+        save_main_image_cooldown(main_cooldown)
         self.stdout.write(
             f"Batch complete: recovered={recovered}, reused={reused}, "
             f"failed={failed}, MLS media requests={api_requests}"
         )
 
     def handle(self, *args, **options):
+        if options.get("refresh_gallery"):
+            if not options.get("mls_id"):
+                raise CommandError("--refresh-gallery requires --mls-id")
+            if options.get("refresh_media") or options.get("refresh_batch") or options.get("all"):
+                raise CommandError("--refresh-gallery cannot be combined with other recovery modes or --all")
+            return self._refresh_gallery(options["mls_id"], options.get("rentals", False))
+
         if options.get("refresh_batch"):
             if options.get("refresh_media"):
                 raise CommandError(

@@ -11,6 +11,7 @@ import hashlib
 import logging
 import time
 import requests
+from contextlib import closing
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,37 @@ def _get_cache_path(mls_id: str, index: int, url: str) -> str:
     return f"listings/{mls_id}/photo_{index:03d}{ext}"
 
 
+def _get_gallery_cache_path(mls_id: str, url: str) -> str:
+    """Identify gallery photos independently of position and expiring credentials.
+
+    MLS Grid puts its signed token in the URL *path*, before /images/.
+    Only that provider-specific prefix is removed; other HTTPS sources
+    retain their full paths (excluding ordinary query parameters).
+    """
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname or not parsed.path:
+        raise ValueError("Gallery photo requires an HTTPS URL with a path")
+
+    stable_path = parsed.path
+    if parsed.hostname.lower() == "media.mlsgrid.com":
+        marker = "/images/"
+        if marker not in stable_path:
+            raise ValueError("MLS Grid gallery URL has no image identity")
+        stable_path = marker + stable_path.split(marker, 1)[1]
+        segments = stable_path.split("/")
+        if len(segments) != 4 or segments[2] != mls_id or not segments[3]:
+            raise ValueError("MLS Grid gallery image does not match MLS ID")
+
+    source = f"{parsed.scheme}://{parsed.netloc.lower()}{stable_path}"
+    digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:24]
+    extension = Path(stable_path).suffix.lower()
+    if extension not in (".jpg", ".jpeg", ".png", ".webp"):
+        extension = ".jpg"
+    return f"listings/{mls_id}/gallery/{digest}{extension}"
+
+
 def _download_and_store(url: str, rel_path: str, max_attempts: int = 5) -> str | None:
     """
     Download URL and save it to Django default storage.
@@ -52,59 +84,72 @@ def _download_and_store(url: str, rel_path: str, max_attempts: int = 5) -> str |
 
     for attempt in range(max_attempts):
         try:
-            resp = requests.get(
+            # closing() releases the connection even on an early return or error.
+            with closing(requests.get(
                 url,
                 timeout=REQUEST_TIMEOUT,
                 stream=True,
-            )
-
-            if resp.status_code == 429:
-                # Record MLS Grid's rate-limit guidance without exposing
-                # the signed image URL/token.
-                retry_after = resp.headers.get("Retry-After", "not provided")
-
-                logger.warning(
-                    "Image cache: 429 for %s | Retry-After: %s",
-                    rel_path,
-                    retry_after,
-                )
-
-                # Do not spend minutes retrying the same image during this run.
-                if attempt >= 1:
+            )) as resp:
+                if resp.status_code == 429:
+                    retry_after = resp.headers.get("Retry-After", "not provided")
                     logger.warning(
-                        "Image cache: giving up on %s after 2 attempts; "
-                        "will retry on a future run",
+                        "Image cache: HTTP 429 for %s | Retry-After: %s",
                         rel_path,
+                        retry_after,
+                    )
+                    raise PrimaryImageRateLimitError(
+                        "Image caching stopped: HTTP 429",
+                        status_code=resp.status_code,
+                        retry_after=resp.headers.get("Retry-After"),
+                    )
+
+                if resp.status_code in (403, 503):
+                    logger.warning(
+                        "Image cache: HTTP %s for %s; stopping gallery recovery",
+                        resp.status_code,
+                        rel_path,
+                    )
+                    raise PrimaryImageBatchStopError(
+                        f"Image caching stopped: HTTP {resp.status_code}",
+                        status_code=resp.status_code,
+                        retry_after=resp.headers.get("Retry-After"),
+                    )
+
+                resp.raise_for_status()
+                content_type = resp.headers.get("Content-Type", "").lower()
+                if not content_type.startswith("image/"):
+                    logger.warning("Image cache: non-image response for %s", rel_path)
+                    return None
+
+                declared_size = resp.headers.get("Content-Length")
+                if declared_size and int(declared_size) > PRIMARY_MAX_BYTES:
+                    logger.warning("Image cache: image too large for %s", rel_path)
+                    return None
+
+                chunks = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > PRIMARY_MAX_BYTES:
+                        logger.warning("Image cache: download size cap hit for %s", rel_path)
+                        return None
+                    chunks.append(chunk)
+
+                if total < 1000:
+                    logger.warning(
+                        "Image cache: suspiciously small response for %s", rel_path
                     )
                     return None
 
-                wait = 3 + random.uniform(0, 2)
-
-                logger.warning(
-                    "Image cache: waiting %.1fs before one retry",
-                    wait,
+                saved_path = default_storage.save(
+                    rel_path, ContentFile(b"".join(chunks))
                 )
+                return default_storage.url(saved_path)
 
-                time.sleep(wait)
-                continue
-
-            resp.raise_for_status()
-
-            data = resp.content
-
-            if len(data) < 1000:
-                logger.warning(
-                    "Image cache: suspiciously small response for %s",
-                    rel_path,
-                )
-                return None
-
-            saved_path = default_storage.save(
-                rel_path,
-                ContentFile(data),
-            )
-
-            return default_storage.url(saved_path)
+        except (PrimaryImageRateLimitError, PrimaryImageBatchStopError):
+            raise
 
         except Exception as e:
             logger.warning(
@@ -140,6 +185,13 @@ def cache_listing_photos(
     # last so MLS Grid gets some breathing room before photo_000.
     permanent_urls = list(image_urls)
 
+    # Reject ambiguous sources: two different signed URLs with the same stable
+    # path cannot safely be identified as separate photos. Do not download any.
+    paths = [_get_gallery_cache_path(mls_id, url) if url else None for url in image_urls]
+    nonempty_paths = [path for path in paths if path]
+    if len(nonempty_paths) != len(set(nonempty_paths)):
+        raise ValueError("Gallery contains ambiguous duplicate photo identities")
+
     image_order = list(range(1, len(image_urls)))
     image_order.append(0)
 
@@ -149,7 +201,7 @@ def cache_listing_photos(
         if not url:
             continue
 
-        rel_path = _get_cache_path(mls_id, i, url)
+        rel_path = paths[i]
 
         # Main listing image is especially important.
         max_attempts = 7 if i == 0 else 5
@@ -177,9 +229,19 @@ PRIMARY_MAX_BYTES = 5 * 1024 * 1024
 class PrimaryImageBatchStopError(Exception):
     """Stop primary-image recovery on HTTP 403 or 503."""
 
+    def __init__(self, *args, status_code=None, retry_after=None):
+        super().__init__(*args)
+        self.status_code = status_code
+        self.retry_after = retry_after
+
 
 class PrimaryImageRateLimitError(Exception):
     """Stop primary-photo recovery when the image server returns HTTP 429."""
+
+    def __init__(self, *args, status_code=None, retry_after=None):
+        super().__init__(*args)
+        self.status_code = status_code
+        self.retry_after = retry_after
 
 
 def cache_primary_photo(mls_id: str, url: str) -> str | None:
@@ -202,11 +264,15 @@ def cache_primary_photo(mls_id: str, url: str) -> str | None:
             if response.status_code == 429:
                 logger.warning("Primary cache: rate limited for %s; stopping", mls_id)
                 raise PrimaryImageRateLimitError(
-                    f"Primary image download rate limited (HTTP 429): {mls_id}"
+                    f"Primary image download rate limited (HTTP 429): {mls_id}",
+                    status_code=response.status_code,
+                    retry_after=response.headers.get("Retry-After"),
                 )
             if response.status_code in (403, 503):
                 raise PrimaryImageBatchStopError(
-                    f"Primary image download stopped (HTTP {response.status_code})"
+                    f"Primary image download stopped (HTTP {response.status_code})",
+                    status_code=response.status_code,
+                    retry_after=response.headers.get("Retry-After"),
                 )
             response.raise_for_status()
             content_type = response.headers.get("Content-Type", "").lower()
