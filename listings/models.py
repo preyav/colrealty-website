@@ -7,6 +7,7 @@ class Listing(models.Model):
         ("active", "Active"),
         ("pending", "Pending"),
         ("sold", "Sold"),
+        ("inactive", "Inactive"),
     ]
 
     LISTING_CATEGORY_CHOICES = [
