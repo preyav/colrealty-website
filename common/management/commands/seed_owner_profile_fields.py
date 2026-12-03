@@ -7,12 +7,22 @@ class Command(BaseCommand):
     help = "Initialize editable owner field labels and action wording; preserve existing settings."
 
     def handle(self, *args, **options):
-        fields = ["owner_type", "first_name", "last_name", "entity_name", "email", "phone", "mailing_address", "mailing_city", "mailing_state", "mailing_zip_code", "is_active", "notes"]
+        fields = [
+            "owner_type", "first_name", "last_name", "entity_name", "email", "phone",
+            "preferred_contact_method",
+            "alternate_contact_name", "alternate_contact_email", "alternate_contact_phone",
+            "representative_name", "representative_role", "representative_email", "representative_phone",
+            "mailing_address", "mailing_city", "mailing_state", "mailing_zip_code",
+            "is_active", "notes",
+        ]
         variants = {
             "first_name": {"individual_label": "Owner First Name", "entity_label": "Contact First Name"},
             "last_name": {"individual_label": "Owner Last Name", "entity_label": "Contact Last Name"},
             "email": {"individual_label": "Owner Email", "entity_label": "Contact Email"},
             "phone": {"individual_label": "Owner Phone", "entity_label": "Contact Phone"},
+        }
+        variants["preferred_contact_method"] = {
+            "": "---------", "email": "Email", "phone": "Phone", "text": "Text message",
         }
         for name in fields:
             field = OwnerProfile._meta.get_field(name)
