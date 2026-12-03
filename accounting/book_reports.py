@@ -35,11 +35,24 @@ def owner_funds(config,as_of=None):
     held=sum((max(ZERO,balances[role]) for role in balances),ZERO)
     available=max(ZERO,cash-held-config.reserve)
     status=coverage(config)
-    # Reconciled operational records are required before declaring funds distributable.
-    reconciled=banks.exists()
-    for bank in banks:
-        if not BankReconciliation.objects.filter(entity_bank=bank,status='final').exists() or JournalLine.objects.filter(account=bank.bank.ledger_account,journal__book_posting__entity=config.entity,journal__book_posting__basis='cash',journal__date__lte=as_of,bank_clearance__isnull=True).exists():reconciled=False
-    return {'config':config,'cash':cash,**balances,'reserve':config.reserve,'available':available if status['complete'] and reconciled and config.enabled else ZERO,'provisional':available,'coverage':status,'reconciled':reconciled}
+    # Expose the existing gates without weakening the distribution safeguard.
+    bank_rows=list(banks)
+    reconciled=bool(bank_rows)
+    blockers=[]
+    if not config.enabled:blockers.append({'code':'funds_disabled'})
+    if status['missing']:blockers.append({'code':'funds_missing_sources','count':len(status['missing']),'sources':status['missing']})
+    if status['legacy']:blockers.append({'code':'funds_legacy'})
+    if not bank_rows:blockers.append({'code':'funds_no_banks'})
+    for bank in bank_rows:
+        has_statement=BankReconciliation.objects.filter(entity_bank=bank,status='final').exists()
+        uncleared=JournalLine.objects.filter(account=bank.bank.ledger_account,journal__book_posting__entity=config.entity,journal__book_posting__basis='cash',journal__date__lte=as_of,bank_clearance__isnull=True)
+        count=uncleared.count()
+        if not has_statement:
+            blockers.append({'code':'funds_no_statement','bank':bank.bank})
+        if count:
+            blockers.append({'code':'funds_uncleared','bank':bank.bank,'count':count})
+        if not has_statement or count:reconciled=False
+    return {'config':config,'cash':cash,**balances,'reserve':config.reserve,'available':available if status['complete'] and reconciled and config.enabled else ZERO,'provisional':available,'coverage':status,'reconciled':reconciled,'blockers':blockers}
 
 def operational_balances(entity=None):
     from leasing.models import Lease
@@ -54,4 +67,6 @@ def operational_balances(entity=None):
     invoices=list(VendorInvoice.objects.filter(work_order__unit__property_id__in=ids).exclude(status__in=['void','disputed']).select_related('work_order__unit__property','vendor').prefetch_related('payments'))
     bills=[invoice for invoice in invoices if invoice.outstanding_amount>0]
     vendor_credits=[invoice for invoice in invoices if invoice.outstanding_amount<0]
-    return {'tenants':tenants,'bills':bills,'vendor_credits':vendor_credits,'owners':[owner_funds(c) for c in configs.select_related('entity','property')]}
+    from .work_settlements import WorkSettlement
+    work_bills=WorkSettlement.objects.filter(work_order__unit__property_id__in=ids,decision='approved',payment__isnull=True).select_related('work_order__unit__property','tenant')
+    return {'work_bills':work_bills,'tenants':tenants,'bills':bills,'vendor_credits':vendor_credits,'owners':[owner_funds(c) for c in configs.select_related('entity','property')]}

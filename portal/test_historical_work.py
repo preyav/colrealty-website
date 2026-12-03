@@ -51,3 +51,32 @@ class HistoricalWorkTests(TestCase):
         self.wo.refresh_from_db();self.assertEqual(self.wo.status,'completed')
         self.actor.is_superuser=False;self.actor.save();self.client.force_login(self.actor)
         self.assertEqual(self.client.get(url).status_code,403)
+
+    def test_evidence_persisted_and_audited_without_invoice(self):
+        evidence = 'https://example.com/completion-folder'
+        record_completion(self.wo.pk,self.when,None,'Repair verified',
+                          canonical(snapshot(self.wo)),self.actor,evidence_url=evidence)
+        self.wo.refresh_from_db()
+        self.assertEqual(self.wo.completion_evidence_url,evidence)
+        self.assertFalse(self.wo.vendor_invoices.exists())
+        event=AuditEvent.objects.filter(action='WORK_ORDER_COMPLETED').latest('pk')
+        self.assertEqual(event.new_values['completion_evidence_url'],evidence)
+
+    def test_unsafe_evidence_rejected_without_completion(self):
+        with self.assertRaises(ValidationError):
+            record_completion(self.wo.pk,self.when,None,'Repair verified',
+                              canonical(snapshot(self.wo)),self.actor,
+                              evidence_url='javascript:alert(1)')
+        self.wo.refresh_from_db()
+        self.assertEqual(self.wo.status,'assigned')
+        self.assertEqual(self.wo.completion_evidence_url,'')
+
+    def test_evidence_rolled_back_with_audit_failure(self):
+        with patch('portal.historical_work.record_event',side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                record_completion(self.wo.pk,self.when,None,'Repair verified',
+                                  canonical(snapshot(self.wo)),self.actor,
+                                  evidence_url='https://example.com/evidence')
+        self.wo.refresh_from_db()
+        self.assertEqual(self.wo.completion_evidence_url,'')
+        self.assertEqual(self.wo.status,'assigned')

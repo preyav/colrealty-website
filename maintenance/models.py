@@ -273,6 +273,7 @@ class WorkOrder(models.Model):
 
     tenant_work_terms = models.TextField(blank=True)
     tenant_work_document = models.URLField(blank=True)
+    completion_evidence_url = models.URLField(blank=True, max_length=2000)
     tenant_expected_completion = models.DateTimeField(null=True, blank=True)
     tenant_arranged_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name='+')
     tenant_arranged_at = models.DateTimeField(null=True, blank=True)

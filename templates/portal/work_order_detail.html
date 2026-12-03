@@ -1,5 +1,5 @@
 {% extends "portal/base.html" %}
-{% load work_completion tenant_work %}
+{% load work_completion tenant_work work_settlement %}
 
 {% block title %}Work Order 360 | Col Realty Portal{% endblock %}
 {% block page_title %}Work Order 360{% endblock %}
@@ -294,6 +294,7 @@
 
 
 {% tenant_work_panel work_order %}
+{% work_settlement_panel work_order request.user %}
 {% if not work_order.is_self_performed %}
 <!-- VENDOR PROCESS -->
 <div class="card">

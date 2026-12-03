@@ -188,11 +188,31 @@ class BookAccountingTests(TestCase):
         receipt.refresh_from_db();self.assertEqual(receipt.status,'recorded')
     def test_rent_reconciliation_includes_client_funds(self):
         from common.management.commands.reconcile_lease_rent import reconcile as rent_reconcile
-        charge=self.charge();advance=self.funds('advance_in','100')
+        # This scenario requires rent due by the report date, on every calendar day.
+        charge=post_charge(self.lease.pk,{
+            'period_start':month_start(self.today,0),
+            'period_end':month_start(self.today,1)-timedelta(days=1),
+            'due_date':self.today,'amount':Decimal('2400'),'notes':'',
+        },uuid.uuid4(),self.staff)
+        advance=self.funds('advance_in','100')
         self.funds('advance_apply','100',source=advance,charge=charge,bank=None)
         report=rent_reconcile(self.lease,self.today)
         self.assertEqual(report['summary']['net_due_through_date'],2300)
         self.assertEqual(report['summary']['client_funds_applied_through_date'],100)
+    def test_rent_reconciliation_excludes_future_due_client_funds_balance(self):
+        from common.management.commands.reconcile_lease_rent import reconcile as rent_reconcile
+        charge=post_charge(self.lease.pk,{
+            'period_start':month_start(self.today,0),
+            'period_end':month_start(self.today,1)-timedelta(days=1),
+            'due_date':self.today+timedelta(days=1),'amount':Decimal('2400'),'notes':'',
+        },uuid.uuid4(),self.staff)
+        advance=self.funds('advance_in','100')
+        self.funds('advance_apply','100',source=advance,charge=charge,bank=None)
+        report=rent_reconcile(self.lease,self.today)
+        self.assertEqual(report['summary']['net_due_through_date'],0)
+        self.assertEqual(report['summary']['future_due_unpaid'],2300)
+        self.assertEqual(report['summary']['client_funds_applied_through_date'],100)
+
     def test_legacy_assignment_preserves_original_journal_and_does_not_copy(self):
         from .book_services import assign_legacy
         journal=post_journal({'date':self.today,'memo':'Existing verified receipt','property':self.property,'unit':self.unit,'fund_type':''},[{'account':self.asset,'debit':100,'credit':0},{'account':self.income,'debit':0,'credit':100}],uuid.uuid4(),self.staff,book_internal=True)

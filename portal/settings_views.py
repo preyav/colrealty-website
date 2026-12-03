@@ -8,6 +8,8 @@ from django.core.exceptions import PermissionDenied,ValidationError
 from django.core.paginator import Paginator
 from django.db import transaction,IntegrityError
 from django.db.models import Q
+from django.db.models.deletion import ProtectedError, RestrictedError
+from .bank_ownership import token as ownership_token, blockers as ownership_blockers, remove_assignment
 from django.forms.models import model_to_dict
 from django.shortcuts import get_object_or_404,render,redirect
 from django.urls import reverse
@@ -48,16 +50,39 @@ def portal_settings(request):
     model=MODELS[tab];raw_id=request.POST.get('record_id','') if request.method=='POST' else request.GET.get('edit','')
     if raw_id and not raw_id.isdigit():raise PermissionDenied
     instance=get_object_or_404(model,pk=raw_id) if raw_id else model()
+    can_remove = tab == 'banks' and bool(instance.pk) and allowed(request.user, 'banks', 'delete') and bool(ui.get('ownership_remove'))
+    ownership_errors = []
+    removal_failed = False
+    removal_version = ''
+    if request.method == 'POST' and request.POST.get('operation') == 'remove_ownership':
+        if not can_remove:
+            raise PermissionDenied
+        try:
+            if request.POST.get('confirm_ownership') != 'on':
+                raise ValidationError(ui['ownership_required'])
+            remove_assignment(instance.pk, request.POST.get('removal_version', ''), request.user, ui, request)
+        except (ProtectedError, RestrictedError):
+            ownership_errors = [ui['ownership_history']]
+        except ValidationError as exc:
+            ownership_errors = exc.messages
+        else:
+            messages.success(request, ui['ownership_removed'])
+            return redirect(reverse('portal:portal_settings') + '?tab=banks')
+        removal_failed = True
+    if can_remove:
+        removal_version = ownership_token(instance, request.user)
+        if not removal_failed:
+            ownership_errors = ownership_blockers(instance, ui)
     action='change' if instance.pk else 'add'
     can_edit=allowed(request.user,tab,action) and not (tab=='fields' and not instance.pk)
-    if request.method=='POST' and (not can_edit or (tab=='banks' and instance.pk)):raise PermissionDenied
+    if request.method=='POST' and not removal_failed and (not can_edit or (tab=='banks' and instance.pk)):raise PermissionDenied
     Form=FORMS[tab];kwargs={'actor':request.user} if tab=='users' else {}
-    form=Form(request.POST if request.method=='POST' else None,instance=instance,**kwargs)
+    form=Form(request.POST if request.method=='POST' and not removal_failed else None,instance=instance,**kwargs)
     if tab=='banks' and instance.pk:can_edit=False
     if not can_edit:
         for field in form.fields.values():field.disabled=True
-    stamp=signing.dumps({'tab':tab,'id':instance.pk,'digest':digest(instance)},salt='portal-settings') if request.method=='GET' else request.POST.get('version','')
-    if request.method=='POST':
+    stamp=signing.dumps({'tab':tab,'id':instance.pk,'digest':digest(instance)},salt='portal-settings') if request.method=='GET' or removal_failed else request.POST.get('version','')
+    if request.method=='POST' and not removal_failed:
         try:
             expected=signing.loads(stamp,salt='portal-settings',max_age=3600)
             if expected.get('tab')!=tab or expected.get('id')!=instance.pk:raise signing.BadSignature
@@ -98,4 +123,4 @@ def portal_settings(request):
             records=records.filter(condition)
     page=Paginator(records,30).get_page(request.GET.get('page'))
     rows=[{'pk':obj.pk,'label':row_label(tab,obj)} for obj in page]
-    return render(request,'portal/settings.html',{'ui':ui,'tabs':[{'key':key,'label':ui[key]} for key in tabs],'tab':tab,'form':form,'record_id':instance.pk,'version':stamp,'rows':rows,'page':page,'q':query,'can_edit':can_edit,'can_add':allowed(request.user,tab,'add') and tab!='fields','section':'settings'})
+    return render(request,'portal/settings.html',{'ui':ui,'tabs':[{'key':key,'label':ui[key]} for key in tabs],'tab':tab,'form':form,'record_id':instance.pk,'version':stamp,'rows':rows,'page':page,'q':query,'can_remove_ownership':can_remove,'ownership_errors':ownership_errors,'removal_version':removal_version,'can_edit':can_edit,'can_add':allowed(request.user,tab,'add') and tab!='fields','section':'settings'})

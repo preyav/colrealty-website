@@ -1,0 +1,56 @@
+{% if wo %}
+<section class="card work-settlement" id="work-settlement">
+  <h2>{{ ui.title }}</h2>
+  {% if wo.status != 'completed' %}<p>{{ ui.pending }}</p>{% endif %}
+  {% if review %}
+  <dl class="settlement-summary">
+    <div><dt>{{ ui.decision }}</dt><dd>{% if review.decision == 'approved' %}{{ ui.approve_choice }}{% else %}{{ ui.none_choice }}{% endif %}</dd></div>
+    <div><dt>{{ ui.amount }}</dt><dd>{{ review.amount|floatformat:2 }}</dd></div>
+    <div><dt>{{ ui.approved_by }}</dt><dd>{{ review.approved_by }}</dd></div>
+    <div><dt>{{ ui.approved_at }}</dt><dd>{{ review.approved_at|date:'m/d/Y H:i' }}</dd></div>
+    <div><dt>{{ ui.approval_reference }}</dt><dd>{{ review.approval_reference }}</dd></div>
+    {% if review.expense_account %}<div><dt>{{ ui.expense_account }}</dt><dd>{{ review.expense_account }}</dd></div>{% endif %}
+  </dl>
+  {% endif %}
+  {% if payment %}
+  <dl class="settlement-summary">
+    <div><dt>{{ ui.method }}</dt><dd>{% if payment.method == 'bank' %}{{ ui.bank_choice }}{% else %}{{ ui.credit_choice }}{% endif %}</dd></div>
+    <div><dt>{{ ui.date }}</dt><dd>{{ payment.date|date:'m/d/Y' }}</dd></div>
+    <div><dt>{{ ui.reference }}</dt><dd>{{ payment.reference }}</dd></div>
+    {% if payment.bank %}<div><dt>{{ ui.bank }}</dt><dd>{{ payment.bank }}</dd></div>{% endif %}
+    {% if payment.charge %}<div><dt>{{ ui.charge }}</dt><dd>{{ payment.charge }}</dd></div>{% endif %}
+  </dl>
+  {% endif %}
+  {% if form %}
+  <details><summary>{% if mode == 'approve' %}{{ ui.review_action }}{% else %}{{ ui.settle_action }}{% endif %}</summary>
+  <form method="post" action="{% url 'portal:work_settlement' wo.pk %}">
+    {% csrf_token %}<input type="hidden" name="settlement_version" value="{{ stamp }}">
+    <div class="settlement-fields">
+      {% for field in form %}<div data-field="{{ field.name }}" class="settlement-field{% if field.name == 'reason' or field.name == 'confirmed' %} settlement-wide{% endif %}">
+        <div class="rent-label-line">{% if field.name == 'confirmed' %}{{ field }}{% endif %}<label for="{{ field.id_for_label }}">{{ field.label }}</label>{% if field.help_text %}<details class="rent-help"><summary aria-label="{{ field.label }}">i</summary><p class="help">{{ field.help_text }}</p></details>{% endif %}</div>{% if field.name != 'confirmed' %}{{ field }}{% endif %}
+      </div>{% endfor %}
+    </div>
+    <button class="btn btn-primary" type="submit">{% if mode == 'approve' %}{{ ui.review_action }}{% else %}{{ ui.settle_action }}{% endif %}</button>
+  </form></details>
+  {% endif %}
+</section>
+<style>
+.work-settlement{padding:24px 28px;margin:24px 0;border:1px solid #dce5ef;border-radius:14px;background:#fff}.work-settlement h2{margin:0 0 18px}.settlement-fields,.settlement-summary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px 28px}.settlement-summary{margin:16px 0}.settlement-summary dt{font-size:.85rem;color:#475569}.settlement-summary dd{margin:5px 0 0;font-weight:600;overflow-wrap:anywhere}.settlement-wide{grid-column:1/-1}.settlement-field input:not([type=checkbox]),.settlement-field select,.settlement-field textarea{box-sizing:border-box;width:100%;padding:12px;border:1px solid #cbd5e1;border-radius:8px;font:inherit}.work-settlement form{margin-top:20px}.work-settlement button{margin-top:20px}.work-settlement>details>summary{cursor:pointer;font-weight:600}.work-settlement .rent-help{position:relative}.work-settlement .rent-help summary{cursor:pointer;color:#01AACE}.work-settlement .rent-help p{position:absolute;z-index:20;width:280px;padding:16px;background:white;box-shadow:0 4px 20px #cbd5e1;border-radius:8px}@media(max-width:700px){.settlement-fields,.settlement-summary{grid-template-columns:1fr}.work-settlement{padding:20px}}
+.work-settlement .rent-label-line{display:flex;align-items:center;gap:8px;margin-bottom:8px}.work-settlement .rent-label-line>label{display:inline;margin:0;width:auto;flex:0 1 auto}.work-settlement .rent-label-line>.rent-help{display:inline-block;flex:0 0 auto;margin:0;padding:0}.work-settlement .rent-help>summary{display:inline-flex;align-items:center;justify-content:center;list-style:none;width:20px;height:20px;padding:0;border-radius:50%;background:#01AACE;color:#fff;font-family:inherit;font-size:13px;font-weight:600;line-height:1;cursor:pointer}.work-settlement .rent-help>summary::-webkit-details-marker{display:none}.work-settlement .rent-help>summary::marker{content:""}.work-settlement .rent-help>summary:focus-visible{outline:2px solid #0f172a;outline-offset:3px}.work-settlement .rent-label-line>input[type=checkbox]{flex:0 0 auto;width:18px;height:18px;margin:0;accent-color:#01AACE}.work-settlement .rent-help>p{left:0;top:calc(100% + 8px);max-width:min(280px,70vw);box-sizing:border-box;margin:0;color:#334155;font-weight:400;line-height:1.5}
+</style>
+{% endif %}
+
+<script>
+(function(){
+  const panel=document.getElementById('work-settlement');if(!panel)return;
+  const form=panel.querySelector('form');if(!form)return;
+  const decision=form.querySelector('[name="decision"]');
+  const method=form.querySelector('[name="method"]');
+  function show(name,visible){const wrap=form.querySelector('[data-field="'+name+'"]');if(!wrap)return;wrap.hidden=!visible;wrap.querySelectorAll('input,select,textarea').forEach(el=>{el.disabled=!visible;});}
+  function update(){
+    if(decision)['amount','expense_account','service_start','service_end','recognition_date','due_date'].forEach(n=>show(n,decision.value==='approved'));
+    if(method){show('bank',method.value==='bank');show('charge',method.value==='credit');}
+  }
+  if(decision)decision.addEventListener('change',update);if(method)method.addEventListener('change',update);update();
+})();
+</script>

@@ -114,3 +114,12 @@ class TenantWorkTests(TestCase):
         self.save();called.clear()
         self.assertEqual(vendor_action(request,self.wo.pk).status_code,302)
         self.assertEqual(called,[])
+
+    def test_notes_change_rejected_even_when_timestamp_is_unchanged(self):
+        old=snapshot(self.wo)
+        WorkOrder.objects.filter(pk=self.wo.pk).update(notes='Changed concurrently')
+        with self.assertRaises(ValidationError):
+            save_arrangement(self.wo.pk,self.data,old,self.actor)
+        self.wo.refresh_from_db()
+        self.assertIsNone(self.wo.performer_tenant_id)
+        self.assertEqual(self.wo.notes,'Changed concurrently')

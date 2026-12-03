@@ -290,3 +290,5 @@ from .book_models import AccountingEntity, PropertyBooks, EntityBank, BookPostin
 from .reimbursement_models import ReimbursementPayer, OnBehalfSettlement, BillReimbursement
 
 from .statement_preferences import IncomeStatementPreference
+
+from .work_settlements import WorkSettlement, WorkSettlementPayment

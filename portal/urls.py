@@ -401,3 +401,6 @@ urlpatterns += [path('leases/<int:lease_id>/rent/allocations/', rent_allocations
 
 from portal.historical_work import record_work_completion
 urlpatterns += [path('work-orders/<int:work_order_id>/record-completion/', record_work_completion, name='record_work_completion')]
+
+from portal.work_settlement_views import work_settlement
+urlpatterns += [path('work-orders/<int:work_order_id>/settlement/', work_settlement, name='work_settlement')]

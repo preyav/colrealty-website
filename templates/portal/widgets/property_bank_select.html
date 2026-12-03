@@ -1,0 +1,23 @@
+{{ select }}
+<script>
+(function () {
+  const bank = document.currentScript.previousElementSibling;
+  const form = bank && bank.closest('form');
+  const entity = form && form.elements.namedItem(bank.dataset.entityField);
+  if (!bank || !entity || bank.disabled) return;
+  const options = JSON.parse(bank.dataset.bankOptions);
+  const blankLabel = bank.querySelector('option[value=""]')?.textContent || '';
+  function refresh() {
+    const selected = bank.value;
+    const eligible = options.filter(option => option.entity === entity.value &&
+      (option.active || option.value === bank.dataset.currentBank));
+    bank.replaceChildren(new Option(blankLabel, ''));
+    eligible.forEach(option => bank.add(new Option(option.label, option.value)));
+    bank.value = eligible.some(option => option.value === selected) ? selected : '';
+  }
+  entity.addEventListener('change', refresh);
+  // Also handle browser-restored values on initial load and back navigation.
+  refresh();
+  window.addEventListener('pageshow', refresh);
+})();
+</script>

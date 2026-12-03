@@ -1,10 +1,12 @@
 """Portal editors over existing configuration; no parallel settings store."""
 from django import forms
+from django.template.loader import render_to_string
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group,Permission
 from django.contrib.auth.password_validation import validate_password
 from copy import copy
 import hashlib
+import json
 from django.apps import apps
 from django.db.models import Q
 from common.models import FormFieldSetting
@@ -50,6 +52,13 @@ class BankOwnershipForm(SettingsForm):
             self.fields['entity'].queryset=AccountingEntity.objects.filter(is_active=True)
             self.fields['bank'].queryset=FinancialAccount.objects.filter(is_active=True,entity_book__isnull=True,ledger_account__account_type='asset').exclude(kind='credit_card')
 
+class PropertyBankSelect(forms.Select):
+    """Use Django's widget renderer for the select and project loader for its script."""
+    def render(self, name, value, attrs=None, renderer=None):
+        select = super().render(name, value, attrs=attrs, renderer=renderer)
+        return render_to_string('portal/widgets/property_bank_select.html', {'select': select})
+
+
 class PropertyAccountingForm(SettingsForm):
     class Meta:
         model=PropertyBooks
@@ -58,9 +67,20 @@ class PropertyAccountingForm(SettingsForm):
         super().__init__(*args,**kwargs)
         if self.instance.pk:self.fields['property'].disabled=True
         else:self.fields['property'].queryset=self.fields['property'].queryset.filter(books__isnull=True)
-        entity_id=self.data.get(self.add_prefix('entity'),self.instance.entity_id) if self.is_bound else self.instance.entity_id
+        entity_id=self.data.get(self.add_prefix('entity')) if self.is_bound else self.initial.get('entity',self.instance.entity_id)
         entity_id=int(entity_id) if str(entity_id).isdigit() else None
+        # Client choices refresh on entity change; POST querysets below still
+        # enforce ownership and active/current-bank eligibility independently.
+        current_bank_ids=[value for value in (self.instance.operating_bank_id,self.instance.deposit_bank_id) if value]
+        available_banks=FinancialAccount.objects.filter(entity_book__isnull=False).exclude(kind='credit_card').filter(Q(is_active=True)|Q(pk__in=current_bank_ids)).select_related('entity_book').order_by('name','pk')
+        bank_options=json.dumps([{'value':str(bank.pk),'label':str(bank),'entity':str(bank.entity_book.entity_id),'active':bank.is_active} for bank in available_banks])
         for name in ['operating_bank','deposit_bank']:
+            original_widget=self.fields[name].widget
+            widget=PropertyBankSelect(attrs=original_widget.attrs.copy(),choices=self.fields[name].choices)
+            self.fields[name].widget=widget
+            widget.attrs['data-bank-options']=bank_options
+            widget.attrs['data-entity-field']=self.add_prefix('entity')
+            widget.attrs['data-current-bank']=str(getattr(self.instance,name+'_id',None) or '')
             self.fields[name].queryset=FinancialAccount.objects.filter(entity_book__entity_id=entity_id).exclude(kind='credit_card').filter(Q(is_active=True)|Q(pk=getattr(self.instance,name+'_id',None)))
         for name,kind in {'rent_income':'income','receivable':'asset','payable':'liability','deposits':'liability','advances':'liability','credits':'liability','owner_equity':'equity'}.items():
             self.fields[name].queryset=ChartAccount.objects.filter(Q(is_active=True,account_type=kind)|Q(pk=getattr(self.instance,name+'_id',None))).order_by('code','name')

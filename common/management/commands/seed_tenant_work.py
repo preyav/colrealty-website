@@ -2,6 +2,8 @@ from django.core.management.base import BaseCommand
 from common.models import FormFieldSetting
 class Command(BaseCommand):
     def handle(self,*args,**kwargs):
+        from django.core.management import call_command
+        call_command('seed_work_settlements', verbosity=0)
         FormFieldSetting.objects.get_or_create(form_key='tenant_work',field_key='ui',defaults={'label':'Tenant-performed work','option_labels':{
             'title':'Tenant-performed work','tenant':'Tenant performing the work','agreed_cost':'Agreed total — time and materials','terms':'Approval, scope and reimbursement terms','document':'Written agreement / supporting link',
             'schedule_confirmed':'Tenant has confirmed the schedule','scheduled_for':'Confirmed start date and time','expected_completion':'Expected completion date and time','edit':'Record or update tenant work arrangement','save':'Save tenant work arrangement',

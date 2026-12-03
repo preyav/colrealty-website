@@ -38,7 +38,7 @@ def eligible_owners(wo):
 
 
 def snapshot(wo):
-    return {'updated':str(wo.updated_at),'status':wo.status,'tenant':wo.performer_tenant_id,'owner':wo.performer_owner_id,'cost':str(wo.estimated_cost),'schedule':str(wo.scheduled_for),'expected_completion':str(wo.tenant_expected_completion),'terms':wo.tenant_work_terms,'document':wo.tenant_work_document}
+    return {'notes':wo.notes,'updated':str(wo.updated_at),'status':wo.status,'tenant':wo.performer_tenant_id,'owner':wo.performer_owner_id,'cost':str(wo.estimated_cost),'schedule':str(wo.scheduled_for),'expected_completion':str(wo.tenant_expected_completion),'terms':wo.tenant_work_terms,'document':wo.tenant_work_document}
 
 
 class TenantWorkForm(forms.Form):
