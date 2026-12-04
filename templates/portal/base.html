@@ -445,5 +445,33 @@
 {% include 'portal/group_navigation_script.html' %}
 {% include 'portal/table_sorting.html' %}
 {% include 'portal/action_colors.html' %}
+<script>
+(() => {
+  const isDecimalInput = (element) =>
+    element instanceof HTMLInputElement &&
+    element.type === 'number' &&
+    element.step !== '' &&
+    Number(element.step) > 0 &&
+    Number(element.step) < 1;
+
+  document.addEventListener('keydown', (event) => {
+    if (
+      isDecimalInput(event.target) &&
+      (event.key === 'ArrowUp' || event.key === 'ArrowDown')
+    ) {
+      event.preventDefault();
+    }
+  }, true);
+
+  document.addEventListener('wheel', (event) => {
+    if (
+      isDecimalInput(event.target) &&
+      document.activeElement === event.target
+    ) {
+      event.target.blur();
+    }
+  }, { capture: true, passive: true });
+})();
+</script>
 </body>
 </html>
